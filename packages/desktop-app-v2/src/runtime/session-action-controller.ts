@@ -33,7 +33,7 @@ const sessionStatus = {
   active: 2,
 } as const;
 
-type AwsCredentialInfo = {
+export type AwsCredentialInfo = {
   sessionToken: {
     aws_access_key_id: string;
     aws_secret_access_key: string;
@@ -104,11 +104,21 @@ function createAwsSsoVerificationWindowService(nativeService: INativeService, ex
   return {
     async openVerificationWindow(
       registerClientResponse: { clientId?: string; clientSecret?: string },
-      startDeviceAuthorizationResponse: { deviceCode?: string; verificationUriComplete?: string }
+      startDeviceAuthorizationResponse: { deviceCode?: string; verificationUriComplete?: string },
+      _windowModality?: string,
+      _onWindowClose?: () => void
     ) {
       const verificationUri = startDeviceAuthorizationResponse.verificationUriComplete?.trim();
       if (!verificationUri) {
         throw new Error("AWS SSO verification URL is missing.");
+      }
+
+      // Extract and log the user code so the user can confirm the auth
+      const userCode = verificationUri.includes("?user_code=")
+        ? verificationUri.split("?user_code=")[1]
+        : null;
+      if (userCode) {
+        console.info(`[Leapp] AWS SSO user code: ${userCode}`);
       }
 
       await openUrlInExternalBrowser(nativeService, execFile, verificationUri);
@@ -746,11 +756,25 @@ export type SessionActionSupport = {
   refreshReason?: string;
 };
 
+export type SessionUpdateParams = {
+  sessionName?: string;
+  region?: string;
+  profileId?: string;
+  roleArn?: string;
+  idpArn?: string;
+  roleSessionName?: string;
+};
+
 type SessionActionController = {
   getSupport: (session: Session) => SessionActionSupport;
   start: (sessionId: string) => Promise<void>;
   stop: (sessionId: string) => Promise<void>;
   refresh: (sessionId: string) => Promise<void>;
+  generateCredentials: (sessionId: string) => Promise<AwsCredentialInfo>;
+  openWebConsole: (sessionId: string) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  updateSession: (sessionId: string, params: SessionUpdateParams) => Promise<void>;
+  duplicateSession: (sessionId: string) => Promise<void>;
 };
 
 class DesktopAwsSessionService {
@@ -807,8 +831,14 @@ class DesktopAwsSessionService {
     throw new Error("Session creation is not part of the section 3 dashboard slice.");
   }
 
-  async update(_: string, __: CreateSessionRequest): Promise<void> {
-    throw new Error("Session editing stays outside the section 3 dashboard slice.");
+  async update(sessionId: string, params: Partial<Session>): Promise<void> {
+    const current = this.repository.getSessionById(sessionId);
+    if (current.status === sessionStatus.active || current.status === sessionStatus.pending) {
+      await this.stop(sessionId);
+    }
+    const updated = { ...current, ...params, sessionId, status: sessionStatus.inactive };
+    this.repository.updateSession(sessionId, updated as Session);
+    this.sessionNotifier.setSessions(this.repository.getSessions());
   }
 
   async generateCredentialsProxy(sessionId: string) {
@@ -833,8 +863,37 @@ class DesktopAwsSessionService {
 
   removeSecrets(_: string): void {}
 
-  async delete(_: string): Promise<void> {
-    throw new Error("Session deletion stays outside the section 3 dashboard slice.");
+  async delete(sessionId: string): Promise<void> {
+    const session = this.repository.getSessionById(sessionId);
+    if (session.status === sessionStatus.active || session.status === sessionStatus.pending) {
+      await this.stop(sessionId);
+    }
+    // Also stop and remove chained sessions that depend on this one
+    const dependants = this.repository.getSessions().filter(
+      (s) => (s as Session & { parentSessionId?: string }).parentSessionId === sessionId
+    );
+    for (const dep of dependants) {
+      if (dep.status === sessionStatus.active || dep.status === sessionStatus.pending) {
+        await this.stop(dep.sessionId);
+      }
+      this.repository.deleteSession(dep.sessionId);
+    }
+    this.repository.deleteSession(sessionId);
+    this.sessionNotifier.setSessions(this.repository.getSessions());
+  }
+
+  async duplicate(sessionId: string): Promise<void> {
+    const session = this.repository.getSessionById(sessionId);
+    const newId = Math.random().toString(36).slice(2, 18);
+    const copy = {
+      ...session,
+      sessionId: newId,
+      sessionName: session.sessionName + " (copy)",
+      status: sessionStatus.inactive,
+      startDateTime: undefined,
+    } as Session;
+    this.repository.addSession(copy);
+    this.sessionNotifier.setSessions(this.repository.getSessions());
   }
 
   async validateCredentials(_: string): Promise<boolean> {
@@ -1070,6 +1129,14 @@ export function createSessionActionController({
     await service.rotate(sessionId);
   };
 
+  const getExecFile = (): ExecFileFn => {
+    const execFile =
+      (nativeService as any).requireModule?.("node:child_process")?.execFile ??
+      (nativeService as any).requireModule?.("child_process")?.execFile;
+    if (!execFile) throw new Error("child_process.execFile unavailable in v2 renderer.");
+    return execFile as ExecFileFn;
+  };
+
   return {
     getSupport,
     start(sessionId: string) {
@@ -1080,6 +1147,206 @@ export function createSessionActionController({
     },
     refresh(sessionId: string) {
       return run(sessionId, "refresh");
+    },
+    async generateCredentials(sessionId: string): Promise<AwsCredentialInfo> {
+      const session = repository.getSessionById(sessionId);
+      if (!isAwsSessionType(session.type)) {
+        throw new Error("Credential generation is only available for AWS sessions.");
+      }
+      return awsSessionService.generateCredentialsProxy(sessionId);
+    },
+    async openWebConsole(sessionId: string): Promise<void> {
+      const session = repository.getSessionById(sessionId);
+      if (!isAwsSessionType(session.type)) {
+        throw new Error("Web Console is only available for AWS sessions.");
+      }
+
+      const creds = await awsSessionService.generateCredentialsProxy(sessionId);
+      const region = session.region || "us-east-1";
+      const isGov = region.startsWith("us-gov-");
+      const signInBase = isGov
+        ? "https://us-east-1.signin.amazonaws-us-gov.com"
+        : "https://us-east-1.signin.aws.amazon.com";
+      const consoleHome = isGov
+        ? `https://console.amazonaws-us-gov.com/console/home?region=${region}`
+        : `https://${region}.console.aws.amazon.com/console/home?region=${region}`;
+
+      const sessionJson = JSON.stringify({
+        sessionId: creds.sessionToken.aws_access_key_id,
+        sessionKey: creds.sessionToken.aws_secret_access_key,
+        sessionToken: creds.sessionToken.aws_session_token,
+      });
+      const tokenRes = await (nativeService as any).fetch(
+        `${signInBase}/federation?Action=getSigninToken&sessionDuration=43200&Session=${encodeURIComponent(sessionJson)}`
+      );
+      const { SigninToken } = (await tokenRes.json()) as { SigninToken: string };
+
+      const loginUrl = new URL(`${signInBase}/federation`);
+      loginUrl.searchParams.set("Action", "login");
+      loginUrl.searchParams.set("Issuer", "Leapp");
+      loginUrl.searchParams.set("Destination", consoleHome);
+      loginUrl.searchParams.set("SigninToken", SigninToken);
+
+      const finalUrl = new URL(`${signInBase}/oauth`);
+      finalUrl.searchParams.set("Action", "logout");
+      finalUrl.searchParams.set("redirect_uri", loginUrl.toString());
+
+      await openUrlInExternalBrowser(nativeService, getExecFile(), finalUrl.toString());
+    },
+    async deleteSession(sessionId: string): Promise<void> {
+      const session = repository.getSessionById(sessionId);
+      const service = getService(session);
+      if (service) {
+        await service.delete(sessionId);
+      } else {
+        repository.deleteSession(sessionId);
+        behaviouralSubjectService.setSessions(repository.getSessions());
+      }
+    },
+    async updateSession(sessionId: string, params: SessionUpdateParams): Promise<void> {
+      const session = repository.getSessionById(sessionId);
+      const service = getService(session);
+      if (service) {
+        await service.update(sessionId, params as any);
+      } else {
+        const updated = { ...session, ...params };
+        repository.updateSession(sessionId, updated as Session);
+        behaviouralSubjectService.setSessions(repository.getSessions());
+      }
+    },
+    async duplicateSession(sessionId: string): Promise<void> {
+      const session = repository.getSessionById(sessionId);
+      const service = getService(session);
+      if (service) {
+        await service.duplicate(sessionId);
+      } else {
+        const newId = Math.random().toString(36).slice(2, 18);
+        const copy = { ...session, sessionId: newId, sessionName: session.sessionName + " (copy)", status: 0, startDateTime: undefined } as Session;
+        repository.addSession(copy);
+        behaviouralSubjectService.setSessions(repository.getSessions());
+      }
+    },
+  };
+}
+
+// ── Integration controller ──────────────────────────────────────────────────
+
+export type IntegrationSnapshot = {
+  id: string;
+  alias: string;
+  type: string;
+  isOnline: boolean;
+  region?: string;
+  portalUrl?: string;
+  accessTokenExpiration?: string;
+};
+
+export type IntegrationController = {
+  syncIntegration: (integrationId: string) => Promise<{ added: number; deleted: number }>;
+  logoutIntegration: (integrationId: string) => Promise<void>;
+  createIntegration: (params: { alias: string; portalUrl: string; region: string }) => Promise<void>;
+  deleteIntegration: (integrationId: string) => Promise<void>;
+};
+
+export function createIntegrationController({
+  behaviouralSubjectService,
+  repository,
+  fileService,
+  nativeService,
+  logService,
+}: {
+  behaviouralSubjectService: BehaviouralSubjectService;
+  repository: Repository;
+  fileService: FileService;
+  nativeService: INativeService;
+  logService: LogService;
+}): IntegrationController {
+  // Lazy-initialize all required services
+  let integrationService: import("../../../core/src/services/integration/aws-sso-integration-service").AwsSsoIntegrationService | null = null;
+
+  const getOrCreateIntegrationService = async () => {
+    if (integrationService) return integrationService;
+
+    const { AwsSsoIntegrationService } = await import("../../../core/src/services/integration/aws-sso-integration-service");
+
+    const execFile: ExecFileFn =
+      (nativeService as any).requireModule?.("node:child_process")?.execFile ??
+      (nativeService as any).requireModule?.("child_process")?.execFile;
+
+    if (!execFile) throw new Error("child_process.execFile unavailable in integration controller.");
+
+    const awsCoreService = new AwsCoreService(createAwsHttpHandler(), nativeService, logService);
+    const keychainService = new DesktopKeychainBridge(nativeService as any, execFile);
+    const verificationWindowService = createAwsSsoVerificationWindowService(nativeService, execFile);
+    const awsSsoOidcService = new AwsSsoOidcService(verificationWindowService as any, repository, true);
+
+    const ssoRoleService = new AwsSsoRoleService(
+      behaviouralSubjectService,
+      repository,
+      fileService,
+      keychainService as any,
+      awsCoreService,
+      nativeService,
+      awsSsoOidcService
+    );
+
+    // Minimal SessionFactory — only SSO sessions are created/deleted during sync
+    const sessionFactory = {
+      getSessionService(type: string) {
+        if (type === sessionType.awsSsoRole) return ssoRoleService;
+        throw new Error(`Integration controller: unsupported session type ${type}`);
+      },
+    } as any;
+
+    const notifyIntegrations = () => {
+      behaviouralSubjectService.setIntegrations([
+        ...repository.listAwsSsoIntegrations(),
+        ...repository.listAzureIntegrations(),
+      ]);
+    };
+
+    integrationService = new AwsSsoIntegrationService(
+      repository,
+      keychainService as any,
+      behaviouralSubjectService,
+      nativeService,
+      sessionFactory,
+      awsSsoOidcService,
+      ssoRoleService
+    );
+
+    return integrationService;
+  };
+
+  const notifyAll = () => {
+    behaviouralSubjectService.setIntegrations([
+      ...repository.listAwsSsoIntegrations(),
+      ...repository.listAzureIntegrations(),
+    ]);
+    behaviouralSubjectService.setSessions(repository.getSessions());
+  };
+
+  return {
+    async syncIntegration(integrationId: string) {
+      const svc = await getOrCreateIntegrationService();
+      const result = await svc.syncSessions(integrationId);
+      notifyAll();
+      return { added: result.sessionsAdded ?? 0, deleted: result.sessionsDeleted ?? 0 };
+    },
+    async logoutIntegration(integrationId: string) {
+      const svc = await getOrCreateIntegrationService();
+      await svc.logout(integrationId);
+      notifyAll();
+    },
+    async createIntegration(params: { alias: string; portalUrl: string; region: string }) {
+      const svc = await getOrCreateIntegrationService();
+      await svc.createIntegration({ alias: params.alias, portalUrl: params.portalUrl, region: params.region, browserOpening: constants.inApp });
+      notifyAll();
+    },
+    async deleteIntegration(integrationId: string) {
+      const svc = await getOrCreateIntegrationService();
+      await svc.deleteIntegration(integrationId);
+      notifyAll();
     },
   };
 }

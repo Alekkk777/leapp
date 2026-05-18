@@ -19,6 +19,8 @@ export default defineConfig(({ mode }) => ({
       "reflect-metadata": fileURLToPath(new URL("./node_modules/reflect-metadata", import.meta.url)),
       "rxjs": fileURLToPath(new URL("./node_modules/rxjs", import.meta.url)),
       "uuid": fileURLToPath(new URL("./node_modules/uuid", import.meta.url)),
+      "date-fns": fileURLToPath(new URL("./node_modules/date-fns", import.meta.url)),
+      "@aws-sdk/util-retry": fileURLToPath(new URL("./node_modules/@aws-sdk/util-retry", import.meta.url)),
     },
   },
   build: {

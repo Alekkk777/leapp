@@ -1,45 +1,7 @@
-import { NavLink, Outlet, useLocation } from "react-router-dom";
-import { useUiState } from "../state/ui-state";
-import { WorkspaceRail } from "./dashboard/WorkspaceRail";
+import { Outlet } from "react-router-dom";
 
-const navigation = [
-  {
-    to: "/dashboard",
-    label: "Dashboard",
-    description: "Primary workspace shell",
-  },
-];
-
+// Shell layout is minimal — each route owns its full-page layout.
+// DashboardWorkspaceView renders the complete .app shell (titlebar + body + statusbar).
 export function ShellLayout() {
-  const location = useLocation();
-  const { compactMode, navCollapsed, toggleCompactMode, toggleNavCollapsed, resetNavigation } = useUiState();
-
-  const dashboardShell = location.pathname.startsWith("/dashboard");
-
-  if (!dashboardShell) {
-    return (
-      <div className="app-shell">
-        <Outlet />
-      </div>
-    );
-  }
-
-  const shellClassName = compactMode ? "app-shell app-shell--dashboard app-shell--compact" : "app-shell app-shell--dashboard";
-
-  return (
-    <div className={shellClassName}>
-      <WorkspaceRail
-        navigation={navigation}
-        compactMode={compactMode}
-        navCollapsed={navCollapsed}
-        toggleCompactMode={toggleCompactMode}
-        toggleNavCollapsed={toggleNavCollapsed}
-        resetNavigation={resetNavigation}
-      />
-
-      <section className="content-area">
-        <Outlet />
-      </section>
-    </div>
-  );
+  return <Outlet />;
 }

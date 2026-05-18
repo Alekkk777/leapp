@@ -9,7 +9,14 @@ import { LogService, LogLevel } from "../../../core/src/services/log-service";
 import { Repository } from "../../../core/src/services/repository";
 import { WorkspaceConsistencyService } from "../../../core/src/services/workspace-consistency-service";
 import { WorkspaceService } from "../../../core/src/services/workspace-service";
-import { createSessionActionController, type SessionActionSupport } from "./session-action-controller";
+import {
+  createSessionActionController,
+  createIntegrationController,
+  type SessionActionSupport,
+  type AwsCredentialInfo,
+  type SessionUpdateParams,
+  type IntegrationSnapshot,
+} from "./session-action-controller";
 
 type Listener = () => void;
 
@@ -27,7 +34,7 @@ export type DesktopRuntimeSnapshot = {
   defaultLocation: string;
   workspaceCredentialMethod: string;
   sessions: Session[];
-  integrations: Integration[];
+  integrations: IntegrationSnapshot[];
   profiles: NamedProfileSnapshot[];
   sessionSelections: SessionSelectionState[];
   sessionCapabilities: Record<string, SessionActionSupport>;
@@ -47,6 +54,15 @@ export type DesktopRuntime = {
     stopSession: (sessionId: string) => Promise<void>;
     refreshSession: (sessionId: string) => Promise<void>;
     clearLastActionError: () => void;
+    generateCredentials: (sessionId: string) => Promise<AwsCredentialInfo>;
+    openWebConsole: (sessionId: string) => Promise<void>;
+    deleteSession: (sessionId: string) => Promise<void>;
+    updateSession: (sessionId: string, params: SessionUpdateParams) => Promise<void>;
+    duplicateSession: (sessionId: string) => Promise<void>;
+    syncIntegration: (integrationId: string) => Promise<{ added: number; deleted: number }>;
+    logoutIntegration: (integrationId: string) => Promise<void>;
+    createIntegration: (params: { alias: string; portalUrl: string; region: string }) => Promise<void>;
+    deleteIntegration: (integrationId: string) => Promise<void>;
   };
 };
 
@@ -77,6 +93,17 @@ function createDesktopNativeService() {
     keytar = null;
   }
 
+  let followRedirects: unknown = null;
+  try {
+    followRedirects = electronWindow.require("follow-redirects");
+  } catch {
+    // fallback: pass-through (no redirect unrolling)
+    followRedirects = {
+      http:  { request: (url: string, cb: (r: any) => void) => { cb({ responseUrl: url }); return { end() {} }; } },
+      https: { request: (url: string, cb: (r: any) => void) => { cb({ responseUrl: url }); return { end() {} }; } },
+    };
+  }
+
   return {
     url: null,
     fs,
@@ -91,7 +118,7 @@ function createDesktopNativeService() {
     semver: null,
     machineId,
     keytar,
-    followRedirects: null,
+    followRedirects,
     httpProxyAgent: null,
     httpsProxyAgent: null,
     process: electronWindow.process ?? null,
@@ -143,6 +170,14 @@ function createDesktopRuntime(): DesktopRuntime {
     logService,
   });
 
+  const integrationController = createIntegrationController({
+    behaviouralSubjectService,
+    repository,
+    fileService,
+    nativeService: nativeService as any,
+    logService,
+  });
+
   const listeners = new Set<Listener>();
   let busySessionId: string | null = null;
   let busyAction: RuntimeActionName | null = null;
@@ -167,7 +202,15 @@ function createDesktopRuntime(): DesktopRuntime {
       defaultLocation: workspace.defaultLocation,
       workspaceCredentialMethod: workspace.credentialMethod,
       sessions,
-      integrations: behaviouralSubjectService.getIntegrations(),
+      integrations: behaviouralSubjectService.getIntegrations().map((i) => ({
+        id: i.id,
+        alias: i.alias,
+        type: i.type as string,
+        isOnline: i.isOnline,
+        region: (i as any).region,
+        portalUrl: (i as any).portalUrl,
+        accessTokenExpiration: (i as any).accessTokenExpiration,
+      })),
       profiles: repository.getProfiles().map((profile) => ({ id: profile.id, name: profile.name })),
       sessionSelections: behaviouralSubjectService.sessionSelections,
       sessionCapabilities,
@@ -240,6 +283,33 @@ function createDesktopRuntime(): DesktopRuntime {
       clearLastActionError() {
         lastActionError = null;
         syncSnapshotAndNotify();
+      },
+      generateCredentials(sessionId: string) {
+        return sessionActionController.generateCredentials(sessionId);
+      },
+      openWebConsole(sessionId: string) {
+        return sessionActionController.openWebConsole(sessionId);
+      },
+      deleteSession(sessionId: string) {
+        return runSessionAction(sessionId, "stop", () => sessionActionController.deleteSession(sessionId));
+      },
+      updateSession(sessionId: string, params: SessionUpdateParams) {
+        return runSessionAction(sessionId, "stop", () => sessionActionController.updateSession(sessionId, params));
+      },
+      duplicateSession(sessionId: string) {
+        return runSessionAction(sessionId, "stop", () => sessionActionController.duplicateSession(sessionId));
+      },
+      syncIntegration(integrationId: string) {
+        return integrationController.syncIntegration(integrationId);
+      },
+      logoutIntegration(integrationId: string) {
+        return integrationController.logoutIntegration(integrationId);
+      },
+      createIntegration(params: { alias: string; portalUrl: string; region: string }) {
+        return integrationController.createIntegration(params);
+      },
+      deleteIntegration(integrationId: string) {
+        return integrationController.deleteIntegration(integrationId);
       },
     },
   };

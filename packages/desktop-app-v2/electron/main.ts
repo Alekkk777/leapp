@@ -7,10 +7,10 @@ remoteMain.initialize();
 
 const createMainWindow = () => {
   const window = new BrowserWindow({
-    width: 1200,
-    height: 760,
-    minWidth: 960,
-    minHeight: 640,
+    width: 1600,
+    height: 960,
+    minWidth: 1100,
+    minHeight: 700,
     autoHideMenuBar: true,
     backgroundColor: "#071012",
     webPreferences: {
@@ -21,6 +21,7 @@ const createMainWindow = () => {
   });
 
   remoteMain.enable(window.webContents);
+  window.maximize();
 
   window.loadFile(join(__dirname, "../../../dist/leapp-client/index.html"));
 

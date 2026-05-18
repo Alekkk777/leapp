@@ -10,6 +10,8 @@ export type VisibilityFilter = "ALL" | "ACTIVE" | "PENDING" | "INACTIVE";
 export type ProviderFilter =
   | "ALL"
   | "AWS"
+  | "AZURE"
+  | "GCP"
   | SessionType.awsIamUser
   | SessionType.awsIamRoleFederated
   | SessionType.awsIamRoleChained
@@ -30,6 +32,15 @@ export type DashboardWorkspaceActions = {
   stopSession: (sessionId: string) => Promise<void>;
   refreshSession: (sessionId: string) => Promise<void>;
   clearLastActionError: () => void;
+  copyCredentials: (sessionId: string) => Promise<void>;
+  openWebConsole: (sessionId: string) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  updateSession: (sessionId: string, params: import("../runtime/session-action-controller").SessionUpdateParams) => Promise<void>;
+  duplicateSession: (sessionId: string) => Promise<void>;
+  syncIntegration: (integrationId: string) => Promise<{ added: number; deleted: number }>;
+  logoutIntegration: (integrationId: string) => Promise<void>;
+  createIntegration: (params: { alias: string; portalUrl: string; region: string }) => Promise<void>;
+  deleteIntegration: (integrationId: string) => Promise<void>;
 };
 
 type DashboardSessionCapability = DesktopRuntimeSnapshot["sessionCapabilities"][string];
@@ -305,7 +316,7 @@ function matchesSearch(session: Session, searchText: string, profileName: string
 function matchesVisibility(session: Session, filter: VisibilityFilter): boolean {
   switch (filter) {
     case "ACTIVE":
-      return session.status === SessionStatus.active;
+      return session.status === SessionStatus.active || session.status === SessionStatus.pending;
     case "PENDING":
       return session.status === SessionStatus.pending;
     case "INACTIVE":
@@ -360,7 +371,7 @@ function createSessionWorkspaceEmptyState(
     };
   }
 
-  if (visibilityFilter !== "ALL" || providerFilter !== "AWS") {
+  if (visibilityFilter !== "ALL" || providerFilter !== "ALL") {
     return {
       kind: "filter",
       title: "No results found.",
@@ -372,13 +383,13 @@ function createSessionWorkspaceEmptyState(
     return {
       kind: "empty",
       title: "Start by adding your first session.",
-      description: "This workspace does not expose any AWS sessions yet.",
+      description: "This workspace does not expose any sessions yet.",
     };
   }
 
   return {
     kind: "generic",
-    title: "No AWS sessions available for this view.",
+    title: "No sessions available for this view.",
     description: "The current workspace state does not match the active dashboard selection.",
   };
 }
@@ -398,7 +409,7 @@ function getIntegrationAlias(session: Session, integrationsById: Map<string, str
 function useDashboardWorkspaceModel({ snapshot, actions }: DashboardWorkspaceRuntime): DashboardWorkspaceModel {
   const [searchText, setSearchText] = useState("");
   const [visibilityFilter, setVisibilityFilter] = useState<VisibilityFilter>("ALL");
-  const [providerFilter, setProviderFilter] = useState<ProviderFilter>("AWS");
+  const [providerFilter, setProviderFilter] = useState<ProviderFilter>("ALL");
   const [sortKey, setSortKey] = useState<SortKey>("status");
 
   const profilesById = useMemo(() => new Map(snapshot.profiles.map((profile) => [profile.id, profile.name])), [snapshot.profiles]);
@@ -430,6 +441,14 @@ function useDashboardWorkspaceModel({ snapshot, actions }: DashboardWorkspaceRun
 
         if (providerFilter === "AWS") {
           return isAwsSessionType(session.type);
+        }
+
+        if (providerFilter === "AZURE") {
+          return session.type === SessionType.azure;
+        }
+
+        if (providerFilter === "GCP") {
+          return session.type === SessionType.google;
         }
 
         return session.type === providerFilter;
@@ -479,8 +498,11 @@ function useDashboardWorkspaceModel({ snapshot, actions }: DashboardWorkspaceRun
   }, [integrationsById, profilesById, selectedSession, snapshot.busyAction, snapshot.busySessionId, snapshot.sessionCapabilities]);
 
   const metrics = useMemo(() => {
-    const activeSessionsCount = awsSessions.filter((session) => session.status === SessionStatus.active).length;
-    const pendingSessionsCount = awsSessions.filter((session) => session.status === SessionStatus.pending).length;
+    const allSessions = snapshot.sessions;
+    const activeSessionsCount = allSessions.filter(
+      (session) => session.status === SessionStatus.active || session.status === SessionStatus.pending
+    ).length;
+    const pendingSessionsCount = allSessions.filter((session) => session.status === SessionStatus.pending).length;
 
     return {
       awsSessionsCount: awsSessions.length,
@@ -660,7 +682,21 @@ function updatePreviewSessions(snapshot: DesktopRuntimeSnapshot, sessionId: stri
 
 export function useDashboardWorkspace(): DashboardWorkspaceModel {
   const runtime = useDesktopRuntime();
-  return useDashboardWorkspaceModel({ snapshot: runtime.snapshot, actions: runtime.actions });
+
+  const actions: DashboardWorkspaceActions = useMemo(() => ({
+    ...runtime.actions,
+    async copyCredentials(sessionId: string) {
+      const creds = await runtime.actions.generateCredentials(sessionId);
+      const text = [
+        `export AWS_ACCESS_KEY_ID=${creds.sessionToken.aws_access_key_id}`,
+        `export AWS_SECRET_ACCESS_KEY=${creds.sessionToken.aws_secret_access_key}`,
+        `export AWS_SESSION_TOKEN=${creds.sessionToken.aws_session_token}`,
+      ].join("\n");
+      await navigator.clipboard.writeText(text);
+    },
+  }), [runtime.actions]);
+
+  return useDashboardWorkspaceModel({ snapshot: runtime.snapshot, actions });
 }
 
 export function useMockDashboardWorkspace(): DashboardWorkspaceModel {
@@ -699,6 +735,42 @@ export function useMockDashboardWorkspace(): DashboardWorkspaceModel {
     clearLastActionError() {
       setSnapshot((current) => ({ ...current, lastActionError: null }));
     },
+    async copyCredentials(_sessionId: string) {
+      const text = [
+        "export AWS_ACCESS_KEY_ID=AKIAPREVIEW000000000",
+        "export AWS_SECRET_ACCESS_KEY=previewSecretKeyNotReal0000000000000000",
+        "export AWS_SESSION_TOKEN=previewSessionTokenNotReal",
+      ].join("\n");
+      await navigator.clipboard.writeText(text);
+    },
+    async openWebConsole(_sessionId: string) {
+      window.open("about:blank", "_blank");
+    },
+    async deleteSession(sessionId: string) {
+      setSnapshot((current) => withPreviewDerived({
+        ...current,
+        sessions: current.sessions.filter((s) => s.sessionId !== sessionId),
+      }));
+    },
+    async updateSession(sessionId: string, params: any) {
+      setSnapshot((current) => withPreviewDerived({
+        ...current,
+        sessions: current.sessions.map((s) => s.sessionId === sessionId ? { ...s, ...params } : s),
+      }));
+    },
+    async duplicateSession(sessionId: string) {
+      setSnapshot((current) => {
+        const original = current.sessions.find((s) => s.sessionId === sessionId);
+        if (!original) return current;
+        const copy = { ...original, sessionId: Math.random().toString(36).slice(2), sessionName: original.sessionName + " (copy)", status: 0 } as Session;
+        return withPreviewDerived({ ...current, sessions: [...current.sessions, copy] });
+      });
+    },
+    async syncIntegration(_id: string) { return { added: 0, deleted: 0 }; },
+    async logoutIntegration(_id: string) {},
+    async createIntegration(_params: any) {},
+    async deleteIntegration(_id: string) {},
+    generateCredentials: async (_: string) => ({ sessionToken: { aws_access_key_id: "PREVIEW", aws_secret_access_key: "preview", aws_session_token: "preview" } }),
   };
 
   return useDashboardWorkspaceModel({ snapshot, actions });
